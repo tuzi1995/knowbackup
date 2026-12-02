@@ -9,6 +9,14 @@ import requests
 from api_config import load_config, normalize_llm_api_url
 
 
+def _safe_print(message):
+    try:
+        print(message)
+    except (OSError, BrokenPipeError):
+        # Logging must never turn a successful API response into a retry.
+        pass
+
+
 def call_embeddings(texts: list[str], batch_size: int = 32, max_retries: int = 3) -> list[list[float]]:
     """
     批量调用 embedding API，返回向量列表。
@@ -54,12 +62,12 @@ def call_embeddings(texts: list[str], batch_size: int = 32, max_retries: int = 3
                 items = sorted(data["data"], key=lambda x: x.get("index", 0))
                 all_embeddings.extend([item["embedding"] for item in items])
                 done = min(i + batch_size, total)
-                print(f"  Embedding 进度: {done}/{total}")
+                _safe_print(f"  Embedding 进度: {done}/{total}")
                 break
             except Exception as e:
                 if attempt < max_retries - 1:
                     wait = 2 ** attempt
-                    print(f"  Embedding 请求失败({e})，{wait}秒后重试...")
+                    _safe_print(f"  Embedding 请求失败({e})，{wait}秒后重试...")
                     time.sleep(wait)
                 else:
                     raise RuntimeError(f"Embedding API 调用失败: {e}") from e

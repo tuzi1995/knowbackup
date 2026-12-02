@@ -1,6 +1,7 @@
 """Build and validate a complete human index before publishing it."""
 
 import os
+import shutil
 import tempfile
 
 from paths import INDEX_DIR, PARSED_CONVERSATIONS_PATH, RUNTIME_DIR
@@ -27,14 +28,21 @@ def rebuild_human_index(xlsx_path, progress_cb=None, stage_cb=None):
         if not data:
             raise ValueError("没有符合检索质量规则的会话，当前检索库未修改")
         report("index", f"准备为 {len(data)} 条会话构建索引...", 30)
-        build_index(parsed_stage, index_dir=index_stage,
-                    progress_cb=lambda m, p: report("index", m, 30 + int((p or 0) * .65)))
+        checkpoint_path = build_index(
+            parsed_stage, index_dir=index_stage,
+            progress_cb=lambda m, p: report("index", m, 30 + int((p or 0) * .65)),
+        )
         report("reload", "校验新索引，成功后切换数据...", 96)
         new_engine = SearchEngine(index_dir=index_stage)
         if new_engine.faiss_index.ntotal != len(new_engine.data):
             raise ValueError("新索引向量数量与会话数量不一致，当前检索库未修改")
         publish_human_index(index_stage, parsed_stage, work_dir)
         new_engine.index_dir = INDEX_DIR
+        if checkpoint_path:
+            try:
+                shutil.rmtree(checkpoint_path)
+            except OSError as exc:
+                report("reload", f"索引已发布，检查点暂未清理: {exc}", 99)
         return new_engine
 
 

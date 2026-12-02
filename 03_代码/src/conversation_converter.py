@@ -200,10 +200,11 @@ def convert_detail_workbook(input_path, output_path):
                 nickname = row[nick_idx] if nick_idx is not None and nick_idx < len(row) else ""
                 time_idx = positions["创建时间"]
                 message_time = _text(row[time_idx]) if time_idx < len(row) else ""
-                try:
-                    message_time = datetime.fromisoformat(message_time).strftime("%Y-%m-%d %H:%M:%S")
-                except ValueError:
-                    raise ValueError(f"工作表 {ws.title}，第 {row_number} 行的创建时间无效：{message_time or '空值'}")
+                if message_time:
+                    try:
+                        message_time = datetime.fromisoformat(message_time).strftime("%Y-%m-%d %H:%M:%S")
+                    except ValueError:
+                        raise ValueError(f"工作表 {ws.title}，第 {row_number} 行的创建时间无效：{message_time}")
                 visitor_id_idx = positions.get("访客ID")
                 visitor_id = _text(row[visitor_id_idx]) if visitor_id_idx is not None and visitor_id_idx < len(row) else ""
                 content_idx = positions["消息内容"]

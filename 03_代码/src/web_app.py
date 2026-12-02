@@ -5,6 +5,7 @@
 """
 
 import os
+import re
 import sys
 import json
 import time
@@ -2298,6 +2299,7 @@ update_status = {
     "progress": 0,
     "logs": [],
     "error": None,
+    "traceback": None,
     "done": False,
 }
 
@@ -2309,7 +2311,54 @@ def _update_log(msg, pct=None):
     update_status["message"] = msg
     if pct is not None:
         update_status["progress"] = pct
-    print(f"[更新] {msg}")
+    try:
+        print(f"[更新] {msg}")
+    except (OSError, BrokenPipeError):
+        # A closed service-output pipe must not terminate the background build.
+        pass
+
+
+def _redact_update_diagnostic(text):
+    """Remove configured credentials before diagnostics reach the UI or log."""
+    text = str(text)
+    text = re.sub(
+        r"(?i)([?&](?:api[_-]?key|token|secret|password)=)[^&\s]+",
+        r"\1<REDACTED>", text,
+    )
+    text = re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+", r"\1<REDACTED>", text)
+    try:
+        from api_config import load_config
+        config = load_config()
+    except Exception:
+        config = {}
+    for name in ("embedding_api_key", "reranker_api_key", "llm_api_key"):
+        secret = str(config.get(name) or "")
+        if secret:
+            text = text.replace(secret, "<REDACTED>")
+    return text
+
+
+def _write_update_failure_log(error, traceback_text):
+    from paths import RUNTIME_DIR
+
+    os.makedirs(RUNTIME_DIR, exist_ok=True)
+    log_path = os.path.join(RUNTIME_DIR, "update_errors.log")
+    fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as log_file:
+            log_file.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
+            log_file.write(f"错误: {_redact_update_diagnostic(error)}\n")
+            log_file.write(_redact_update_diagnostic(traceback_text))
+            if not traceback_text.endswith("\n"):
+                log_file.write("\n")
+            log_file.flush()
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
 
 
 def _run_ai_pipeline(xlsx_path):
@@ -2385,6 +2434,7 @@ def _run_update(xlsx_path, rebuild_clusters=False, corpus="human", media_target=
         update_status["running"] = True
         update_status["done"] = False
         update_status["error"] = None
+        update_status["traceback"] = None
         update_status["logs"] = []
         update_status["progress"] = 0
         update_status["corpus"] = corpus
@@ -2470,23 +2520,48 @@ def _run_update(xlsx_path, rebuild_clusters=False, corpus="human", media_target=
         _update_log("更新完成！", 100)
         update_status["done"] = True
 
-    except Exception as e:
+    except BaseException as e:  # 保证异常详情先进入状态，再尽力保存完整堆栈
         import traceback
-        tb = traceback.format_exc()
-        traceback.print_exc()
-        update_status["error"] = str(e)
-        update_status["traceback"] = tb
-        _update_log(f"更新失败: {e}")
-    except BaseException as e:  # SystemExit / KeyboardInterrupt 等也不能让界面静默卡死
-        import traceback
-        tb = traceback.format_exc()
-        update_status["error"] = f"{type(e).__name__}: {e}"
-        update_status["traceback"] = tb
-        _update_log(f"更新中断: {type(e).__name__}: {e}")
+        try:
+            raw_detail = str(e).strip()
+        except BaseException:
+            raw_detail = "异常详情无法读取"
+        if not raw_detail:
+            raw_detail = "未提供异常描述"
+        try:
+            error_detail = _redact_update_diagnostic(
+                f"{type(e).__name__}: {raw_detail}"
+            )
+        except BaseException:
+            error_detail = f"{type(e).__name__}: 更新失败（详情脱敏处理失败）"
+        update_status["error"] = error_detail
+        update_status["message"] = f"更新失败: {error_detail}"
+        update_status["logs"].append(update_status["message"])
+        update_status["logs"] = update_status["logs"][-200:]
+
+        try:
+            tb = _redact_update_diagnostic(traceback.format_exc())
+            update_status["traceback"] = tb
+            _write_update_failure_log(error_detail, tb)
+        except BaseException as logging_error:
+            update_status["traceback"] = (
+                f"{type(logging_error).__name__}: 无法写入完整更新日志"
+            )
     finally:
         # 兜底：只要没正常完成且没记录错误，也标记为失败，避免前端永远停在"更新中..."
         if not update_status["done"] and not update_status["error"]:
-            update_status["error"] = "更新异常中断，请查看服务端日志"
+            update_status["error"] = "更新异常中断：后台任务未正常完成，也未提供异常详情"
+            update_status["message"] = update_status["error"]
+            update_status["logs"].append(update_status["error"])
+            try:
+                _write_update_failure_log(
+                    update_status["error"],
+                    "后台任务在未设置 done/error 的情况下退出；未捕获到 Python 异常堆栈。\n",
+                )
+            except BaseException as logging_error:
+                update_status["traceback"] = (
+                    f"{type(logging_error).__name__}: 无法写入更新日志"
+                )
         update_status["running"] = False
 
 
@@ -2569,8 +2644,9 @@ def _start_update(path, rebuild_clusters=False, corpus="human", media_target=200
     with update_lock:
         if update_status["running"]:
             return False
-        update_status.update(running=True, done=False, error=None, step="parse",
-                             logs=[], progress=0, message="准备中...", corpus=corpus)
+        update_status.update(running=True, done=False, error=None, traceback=None,
+                             step="parse", logs=[], progress=0,
+                             message="准备中...", corpus=corpus)
         try:
             threading.Thread(target=_run_update,
                              args=(path, rebuild_clusters, corpus, media_target), daemon=True).start()

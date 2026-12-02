@@ -5,17 +5,20 @@
   - 关键词索引（jieba 分词 + BM25，含自定义产品词典）
 """
 
+import hashlib
 import json
 import os
-import sys
 import pickle
+import shutil
+import sys
+import tempfile
 import numpy as np
 import jieba
 from rank_bm25 import BM25Okapi
 
 # 将 src 目录加入导入路径
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
-from paths import INDEX_DIR, PARSED_CONVERSATIONS_PATH
+from paths import INDEX_DIR, PARSED_CONVERSATIONS_PATH, RUNTIME_DIR
 
 # ---------- 配置 ----------
 LOCAL_MODEL_NAME = "BAAI/bge-small-zh-v1.5"
@@ -52,10 +55,205 @@ def load_custom_dict():
         jieba.add_word(word, freq=10000)
 
 
-def build_index(parsed_path: str, progress_cb=None, index_dir=None):
+CHECKPOINT_VERSION = 1
+EMBEDDING_TEXT_VERSION = 1
+
+
+def _embedding_text(item):
+    """Build the exact text sent to the embedding model for one conversation."""
+    text = item["problem_text"]
+    if item["models"]:
+        text += "\n型号: " + " ".join(item["models"])
+    if item["error_codes"]:
+        text += "\n错误码: " + " ".join(item["error_codes"])
+    media_summary = item.get("media_summary") or {}
+    if media_summary.get("has_agent_media"):
+        hints = []
+        if media_summary.get("agent_img"):
+            hints.append(f"{media_summary['agent_img']}张操作示意图")
+        if media_summary.get("agent_video"):
+            hints.append(f"{media_summary['agent_video']}个操作演示视频")
+        if hints:
+            text += "\n客服提供了" + "、".join(hints)
+    return text
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _atomic_write_json(path, value):
+    directory = os.path.dirname(path)
+    fd, temporary_path = tempfile.mkstemp(prefix=".checkpoint-", dir=directory)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as target:
+            json.dump(value, target, ensure_ascii=False)
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
+
+
+def _prepare_api_checkpoint(parsed_path, api_config, total, checkpoint_root):
+    configured_dimensions = int(api_config.get("embedding_dimensions") or 0)
+    source_hash = _sha256_file(parsed_path)
+    identity = {
+        "checkpoint_version": CHECKPOINT_VERSION,
+        "embedding_text_version": EMBEDDING_TEXT_VERSION,
+        "source_sha256": source_hash,
+        "api_url_sha256": hashlib.sha256(
+            str(api_config.get("embedding_api_url", "")).rstrip("/").encode("utf-8")
+        ).hexdigest(),
+        "model": api_config.get("embedding_model", ""),
+        "configured_dimensions": configured_dimensions,
+        "total": total,
+    }
+    signature = hashlib.sha256(
+        json.dumps(identity, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    checkpoint_path = os.path.join(checkpoint_root, signature)
+    vector_path = os.path.join(checkpoint_path, "vectors.npy")
+    manifest_path = os.path.join(checkpoint_path, "manifest.json")
+    os.makedirs(checkpoint_root, mode=0o700, exist_ok=True)
+    os.chmod(checkpoint_root, 0o700)
+
+    completed = 0
+    dimensions = 0
+    valid_checkpoint = False
+    if os.path.isfile(manifest_path) and os.path.isfile(vector_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as source:
+                manifest = json.load(source)
+            dimensions = int(manifest["dimensions"])
+            completed = int(manifest["completed_count"])
+            vectors = np.load(vector_path, mmap_mode="r")
+            valid_checkpoint = (
+                manifest.get("identity") == identity
+                and manifest.get("checkpoint_version") == CHECKPOINT_VERSION
+                and vectors.dtype == np.float32
+                and vectors.shape == (total, dimensions)
+                and 0 < dimensions
+                and 0 <= completed <= total
+                and (not configured_dimensions or dimensions == configured_dimensions)
+            )
+            del vectors
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+            valid_checkpoint = False
+
+    if not valid_checkpoint:
+        if os.path.isdir(checkpoint_path):
+            shutil.rmtree(checkpoint_path)
+        os.makedirs(checkpoint_path, mode=0o700)
+        completed = 0
+        dimensions = configured_dimensions
+    else:
+        os.chmod(checkpoint_path, 0o700)
+        os.chmod(vector_path, 0o600)
+
+    return {
+        "identity": identity,
+        "path": checkpoint_path,
+        "vector_path": vector_path,
+        "manifest_path": manifest_path,
+        "completed": completed,
+        "dimensions": dimensions,
+        "configured_dimensions": configured_dimensions,
+    }
+
+
+def _build_api_vectors(data, api_config, parsed_path, checkpoint_root, log):
+    from api_client import call_embeddings
+
+    checkpoint = _prepare_api_checkpoint(
+        parsed_path, api_config, len(data), checkpoint_root
+    )
+    total = len(data)
+    completed = checkpoint["completed"]
+    dimensions = checkpoint["dimensions"]
+    vector_path = checkpoint["vector_path"]
+
+    if completed:
+        log(f"从断点恢复向量: {completed}/{total}",
+            25 + int(65 * completed / total))
+        vectors = np.load(vector_path, mmap_mode="r+")
+    elif dimensions:
+        vectors = np.lib.format.open_memmap(
+            vector_path, mode="w+", dtype=np.float32, shape=(total, dimensions)
+        )
+        os.chmod(vector_path, 0o600)
+    else:
+        vectors = None
+
+    for start in range(completed, total, BATCH_SIZE):
+        end = min(start + BATCH_SIZE, total)
+        texts = [_embedding_text(item) for item in data[start:end]]
+        batch_vectors = call_embeddings(texts, batch_size=BATCH_SIZE)
+        batch_array = np.asarray(batch_vectors, dtype=np.float32)
+        if batch_array.ndim != 2 or batch_array.shape[0] != end - start:
+            raise ValueError(
+                f"Embedding 返回数量异常: 期望 {end - start} 条，"
+                f"实际 {batch_array.shape[0] if batch_array.ndim else 0} 条"
+            )
+        if dimensions and batch_array.shape[1] != dimensions:
+            raise ValueError(
+                f"Embedding 维度异常: 配置/检查点为 {dimensions}，"
+                f"本批返回 {batch_array.shape[1]}"
+            )
+        if not dimensions:
+            dimensions = int(batch_array.shape[1])
+            vectors = np.lib.format.open_memmap(
+                vector_path, mode="w+", dtype=np.float32,
+                shape=(total, dimensions),
+            )
+            os.chmod(vector_path, 0o600)
+        if batch_array.shape[1] != dimensions:
+            raise ValueError(
+                f"Embedding 维度异常: 期望 {dimensions}，实际 {batch_array.shape[1]}"
+            )
+        if not np.isfinite(batch_array).all():
+            raise ValueError("Embedding 返回了非有限数值，已停止写入检查点")
+
+        vectors[start:end] = batch_array
+        vectors.flush()
+        completed = end
+        _atomic_write_json(checkpoint["manifest_path"], {
+            "checkpoint_version": CHECKPOINT_VERSION,
+            "identity": checkpoint["identity"],
+            "dimensions": dimensions,
+            "completed_count": completed,
+        })
+        del texts, batch_vectors, batch_array
+
+        batch_num = (end + BATCH_SIZE - 1) // BATCH_SIZE
+        total_batches = (total + BATCH_SIZE - 1) // BATCH_SIZE
+        if batch_num % 5 == 0 or end == total:
+            pct = 25 + int(65 * batch_num / total_batches)
+            log(f"  向量化进度: {end}/{total}", pct)
+
+    if vectors is not None:
+        vectors.flush()
+        del vectors
+    return vector_path, dimensions, checkpoint["path"]
+
+
+def build_index(parsed_path: str, progress_cb=None, index_dir=None, checkpoint_dir=None):
     index_dir = index_dir or INDEX_DIR
+    checkpoint_dir = checkpoint_dir or os.path.join(
+        RUNTIME_DIR, "human_embedding_checkpoints"
+    )
+
     def log(msg, pct=None):
-        print(msg)
+        try:
+            print(msg)
+        except (OSError, BrokenPipeError):
+            pass
         if progress_cb:
             progress_cb(msg, pct)
 
@@ -69,41 +267,18 @@ def build_index(parsed_path: str, progress_cb=None, index_dir=None):
     if not data:
         raise ValueError("没有符合检索质量规则的会话，未构建索引")
 
-    # ---------- 构建检索文本 ----------
-    texts_for_embedding = []
-    texts_for_bm25 = []
-
-    for item in data:
-        # 语义匹配用：问题描述 + 型号 + 错误码
-        embed_text = item["problem_text"]
-        if item["models"]:
-            embed_text += "\n型号: " + " ".join(item["models"])
-        if item["error_codes"]:
-            embed_text += "\n错误码: " + " ".join(item["error_codes"])
-        # 客服发送了操作图/视频时，给语义检索一个素材提示，便于搜"图示/操作视频"
-        ms = item.get("media_summary") or {}
-        if ms.get("has_agent_media"):
-            hints = []
-            if ms.get("agent_img"):
-                hints.append(f"{ms['agent_img']}张操作示意图")
-            if ms.get("agent_video"):
-                hints.append(f"{ms['agent_video']}个操作演示视频")
-            if hints:
-                embed_text += "\n客服提供了" + "、".join(hints)
-        texts_for_embedding.append(embed_text)
-
-        # BM25 用：问题 + 解答全文
-        bm25_text = item["problem_text"] + "\n" + item["solution_text"]
-        texts_for_bm25.append(bm25_text)
-
-    # ---------- 1. BM25 索引 ----------
+    # ---------- 构建 BM25 关键词索引 ----------
     log("\n构建 BM25 关键词索引（含自定义词典）...", 15)
-    tokenized_corpus = [list(jieba.cut(t)) for t in texts_for_bm25]
+    tokenized_corpus = [
+        list(jieba.cut(item["problem_text"] + "\n" + item["solution_text"]))
+        for item in data
+    ]
     bm25 = BM25Okapi(tokenized_corpus)
+    del tokenized_corpus
     log("  BM25 索引完成", 20)
 
-    # ---------- 2. 语义向量索引 ----------
-    # 优先使用 API embedding，未配置则用本地模型
+    # ---------- 语义向量索引 ----------
+    api_checkpoint_path = None
     use_api = False
     try:
         from api_config import is_api_configured, load_config
@@ -113,30 +288,28 @@ def build_index(parsed_path: str, progress_cb=None, index_dir=None):
         pass
 
     if use_api:
-        from api_client import call_embeddings
         from api_config import load_config as load_api_config
         api_cfg = load_api_config()
         log(f"\n使用 API Embedding: {api_cfg['embedding_model']}", 25)
-
-        # 分批调用以便报告进度
-        all_embeddings = []
-        total_batches = (len(texts_for_embedding) + BATCH_SIZE - 1) // BATCH_SIZE
-        for bi in range(0, len(texts_for_embedding), BATCH_SIZE):
-            batch = texts_for_embedding[bi:bi + BATCH_SIZE]
-            vecs = call_embeddings(batch, batch_size=BATCH_SIZE)
-            all_embeddings.extend(vecs)
-            batch_num = bi // BATCH_SIZE + 1
-            pct = 25 + int(65 * batch_num / total_batches)
-            if batch_num % 5 == 0 or batch_num == total_batches:
-                log(f"  向量化进度: {bi + len(batch)}/{len(texts_for_embedding)}", pct)
-
-        embeddings = np.array(all_embeddings, dtype=np.float32)
-        norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
-        norms[norms == 0] = 1.0
-        embeddings = embeddings / norms
-        dim = embeddings.shape[1]
+        vector_path, dim, api_checkpoint_path = _build_api_vectors(
+            data, api_cfg, parsed_path, checkpoint_dir, log
+        )
         model_name = api_cfg["embedding_model"]
-        log(f"  向量矩阵: {embeddings.shape}", 90)
+
+        import faiss
+        index = faiss.IndexFlatIP(dim)
+        vectors = np.load(vector_path, mmap_mode="r")
+        index_batch_size = BATCH_SIZE * 16
+        for start in range(0, len(data), index_batch_size):
+            end = min(start + index_batch_size, len(data))
+            batch = np.array(vectors[start:end], dtype=np.float32, copy=True)
+            norms = np.linalg.norm(batch, axis=1, keepdims=True)
+            norms[norms == 0] = 1.0
+            batch /= norms
+            index.add(batch)
+            del batch, norms
+        del vectors
+        log(f"  向量矩阵: ({len(data)}, {dim})", 90)
     else:
         log(f"\n使用本地模型: {LOCAL_MODEL_NAME}", 25)
         from sentence_transformers import SentenceTransformer
@@ -145,6 +318,7 @@ def build_index(parsed_path: str, progress_cb=None, index_dir=None):
         log(f"  模型加载完成，向量维度: {dim}", 30)
 
         log("生成向量嵌入...", 35)
+        texts_for_embedding = [_embedding_text(item) for item in data]
         embeddings = model.encode(
             texts_for_embedding,
             batch_size=BATCH_SIZE,
@@ -152,16 +326,19 @@ def build_index(parsed_path: str, progress_cb=None, index_dir=None):
             normalize_embeddings=True,
             convert_to_numpy=True,
         )
+        del texts_for_embedding
         model_name = LOCAL_MODEL_NAME
         log(f"  向量矩阵: {embeddings.shape}", 90)
 
-    # FAISS 内积索引（向量已归一化，内积=余弦相似度）
-    import faiss
-    index = faiss.IndexFlatIP(dim)
-    index.add(embeddings.astype(np.float32))
+        import faiss
+        index = faiss.IndexFlatIP(dim)
+        for start in range(0, len(embeddings), BATCH_SIZE * 16):
+            index.add(np.asarray(embeddings[start:start + BATCH_SIZE * 16], dtype=np.float32))
+        del embeddings
+
     log(f"  FAISS 索引完成，共 {index.ntotal} 条向量", 93)
 
-    # ---------- 3. 保存 ----------
+    # ---------- 保存 ----------
     log("保存索引文件...", 95)
     faiss_path = os.path.join(index_dir, "faiss.index")
     bm25_path = os.path.join(index_dir, "bm25.pkl")
@@ -181,6 +358,9 @@ def build_index(parsed_path: str, progress_cb=None, index_dir=None):
         }, f, ensure_ascii=False)
 
     log(f"索引保存完成！共 {len(data)} 条", 100)
+    # The import pipeline removes this only after the new index is validated
+    # and atomically published. On any earlier failure it remains resumable.
+    return api_checkpoint_path
 
 
 if __name__ == "__main__":
