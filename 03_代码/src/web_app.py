@@ -26,6 +26,16 @@ ai_engine = None     # 智能客服问答引擎（索引未构建时为 None）
 media_store = None   # 客服图片素材库（未构建时为空对象）
 
 
+NO_INDEX = "尚未建立人工客服索引，请在「设置 → 数据更新」中导入历史会话。"
+
+
+def load_human_index(index_dir):
+    files = ("model_info.json", "data.json", "faiss.index", "bm25.pkl")
+    if not all(os.path.isfile(os.path.join(index_dir, name)) for name in files):
+        return None
+    return SearchEngine(str(index_dir))
+
+
 def get_engine(corpus):
     """按语料返回对应引擎：human=人工客服，ai=智能客服"""
     return ai_engine if corpus == "ai" else engine
@@ -1592,6 +1602,10 @@ async function loadStats() {
   try {
     const resp = await fetch('/api/stats');
     const s = await resp.json();
+    if (s.ready === false) {
+      document.getElementById('statusBar').textContent = s.message;
+      return;
+    }
     const modelLabel = s.use_api ? 'API 向量' : '本地模型';
     const rerankLabel = s.reranker_enabled ? ' + Reranker' : '';
     document.getElementById('statusBar').innerHTML =
@@ -1813,6 +1827,8 @@ def api_stats():
     """返回索引数据概况：会话数、日期范围、更新时间、模型信息"""
     import os
     from paths import INDEX_DIR
+    if engine is None:
+        return jsonify(ready=False, total=0, message=NO_INDEX)
     data = engine.data
     times = [item.get("start_time", "") for item in data if item.get("start_time")]
     times.sort()
@@ -1931,6 +1947,8 @@ def api_cluster_detail(cluster_id):
         return jsonify({"error": "聚类不存在"}), 404
 
     # 获取成员会话
+    if engine is None:
+        return jsonify(error=NO_INDEX), 503
     member_ids = cluster.get("member_ids", [])
     conversations = []
     for item in engine.data:
@@ -1971,6 +1989,8 @@ def api_search():
     if not q:
         return jsonify({"error": "请输入查询内容"}), 400
 
+    if engine is None:
+        return jsonify(error=NO_INDEX), 503
     t0 = time.time()
     try:
         results, filter_tags = engine.search(
@@ -2064,6 +2084,8 @@ def api_summarize():
 
 @app.route("/api/conversation/<conv_id>")
 def api_conversation(conv_id):
+    if engine is None:
+        return jsonify(error=NO_INDEX), 503
     item = engine.get_conversation(conv_id)
     if item is None:
         return jsonify({"error": "未找到该会话"}), 404
@@ -2266,7 +2288,8 @@ def api_dict():
         # 重新加载词典并重建 BM25
         from text_utils import load_custom_dict
         load_custom_dict()
-        engine.rebuild_bm25()
+        if engine is not None:
+            engine.rebuild_bm25()
         return jsonify({"ok": True})
     d = load_dict()
     # 返回给前端：默认词和用户词分开标注
@@ -2724,7 +2747,11 @@ def api_update_status():
 
 if __name__ == "__main__":
     print("正在加载人工客服索引，请稍候...")
-    engine = SearchEngine()
+    from paths import CONFIG_DIR, INDEX_DIR
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    engine = load_human_index(INDEX_DIR)
+    if engine is None:
+        print(NO_INDEX)
     # 智能客服索引（可选，未构建时不阻塞启动）
     try:
         from paths import AI_INDEX_DIR
